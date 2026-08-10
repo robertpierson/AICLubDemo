@@ -1,0 +1,462 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AI Learns Snake — live neuroevolution demo</title>
+<style>
+  :root{
+    --bg:#0b1020; --panel:#131a30; --line:#243154;
+    --ink:#e8edf9; --dim:#8d9ac0;
+    --best:#ffc44d; --mean:#4dd6ff; --live:#7dffb2;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%}
+  body{
+    margin:0; background:var(--bg); color:var(--ink);
+    font:16px/1.45 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+    display:flex; flex-direction:column; overflow:hidden;
+  }
+  header{padding:14px 22px; border-bottom:1px solid var(--line); flex:0 0 auto}
+  header h1{margin:0; font-size:24px; letter-spacing:.2px}
+  header p{margin:4px 0 0; color:var(--dim); font-size:15px}
+  header a{color:var(--mean)}
+  main{flex:1 1 auto; display:flex; gap:18px; padding:18px; min-height:0}
+  .stage{flex:1 1 auto; display:flex; align-items:center; justify-content:center; min-width:0}
+  #game{height:100%; max-height:100%; aspect-ratio:1/1; border:1px solid var(--line); border-radius:12px; background:#0d1426}
+  aside{flex:0 0 380px; display:flex; flex-direction:column; gap:14px; overflow:auto}
+  .card{background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:14px}
+  .card h2{margin:0 0 10px; font-size:13px; letter-spacing:1.6px; text-transform:uppercase; color:var(--dim)}
+  .stats{display:grid; grid-template-columns:1fr 1fr; gap:10px}
+  .stat b{display:block; font-size:30px; font-variant-numeric:tabular-nums; line-height:1.1}
+  .stat span{font-size:12px; letter-spacing:1.2px; text-transform:uppercase; color:var(--dim)}
+  canvas.wide{width:100%; display:block}
+  .cap{margin:10px 0 0; font-size:14px; color:var(--dim)}
+  .cap em{color:var(--ink); font-style:normal}
+  .legend{display:flex; gap:16px; font-size:13px; color:var(--dim); margin-top:8px}
+  .legend i{display:inline-block; width:12px; height:3px; border-radius:2px; vertical-align:middle; margin-right:6px}
+  .controls{display:flex; gap:10px}
+  button{
+    flex:1; padding:10px; font:inherit; font-size:14px; color:var(--ink);
+    background:#1c2542; border:1px solid var(--line); border-radius:9px; cursor:pointer;
+  }
+  button:hover{background:#25315a}
+</style>
+</head>
+<body>
+
+<header>
+  <h1>Nobody is playing this snake.</h1>
+  <p>80 tiny neural networks each play their own board at once. You watch the one doing best. Bad ones die, good ones make copies with small random changes. <a href="../index.html">&larr; other demos</a></p>
+</header>
+
+<main>
+  <div class="stage"><canvas id="game" width="480" height="480"></canvas></div>
+
+  <aside>
+    <div class="card stats">
+      <div class="stat"><b id="s-gen">1</b><span>Generation</span></div>
+      <div class="stat"><b id="s-alive">80</b><span>Still alive</span></div>
+      <div class="stat"><b id="s-score">0</b><span>Apples (leader)</span></div>
+      <div class="stat"><b id="s-record">0</b><span>All-time record</span></div>
+    </div>
+
+    <div class="card">
+      <h2>Learning curve</h2>
+      <canvas id="chart" class="wide" width="700" height="380"></canvas>
+      <div class="legend">
+        <span><i style="background:var(--best)"></i>best of generation</span>
+        <span><i style="background:var(--mean)"></i>average</span>
+      </div>
+      <p class="cap" id="cap">Each point is one whole generation. The line going up <em>is</em> the learning.</p>
+    </div>
+
+    <div class="card">
+      <h2>Inside the leading snake</h2>
+      <canvas id="brain" class="wide" width="700" height="340"></canvas>
+      <p class="cap">7 things it senses on the left, 3 choices on the right: turn left, go straight, turn right. It only sees the world from its own head &mdash; "left" means its left. Line brightness = how much that connection matters. Orange pushes for, blue pushes against.</p>
+    </div>
+
+    <div class="controls">
+      <button id="btn-speed">Speed 1&times;</button>
+      <button id="btn-reset">Start over</button>
+    </div>
+  </aside>
+</main>
+
+<script>
+"use strict";
+
+/* ---------- world constants ---------- */
+const GRID = 15, CELL = 32;
+const DIRS = [[0,-1],[1,0],[0,1],[-1,0]];   // up, right, down, left
+const POP = 80, ELITE_FRAC = 0.2, MUT_RATE = 0.09, MUT_SIZE = 0.45;
+const IN = 7, HID = 10, OUT = 3;
+const STARVE = 90;                // extra steps allowed per unit of body length
+const SCORE_CAP = 30;             // a snake past this has clearly solved the game
+const SOLVED_STREAK = 5;          // that many solved generations in a row => start the story over
+const SPEEDS = [1, 2, 4, 16];     // first one is the default — watchable pace
+const MOVES_PER_FRAME = 0.25;     // at 1x: 15 snake moves per second
+
+/* ---------- tiny neural net ---------- */
+function randn(){
+  let u = 0, v = 0;
+  while (u === 0) u = Math.random();
+  while (v === 0) v = Math.random();
+  return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
+}
+function newBrain(){
+  const fill = n => Array.from({length:n}, () => randn() * 0.8);
+  return { w1: fill(IN*HID), b1: fill(HID), w2: fill(HID*OUT), b2: fill(OUT),
+           h: new Array(HID).fill(0), out: new Array(OUT).fill(1/OUT) };
+}
+function think(brain, inputs){
+  for (let j = 0; j < HID; j++){
+    let s = brain.b1[j];
+    for (let i = 0; i < IN; i++) s += inputs[i] * brain.w1[j*IN + i];
+    brain.h[j] = Math.tanh(s);
+  }
+  const raw = new Array(OUT);
+  let max = -Infinity;
+  for (let k = 0; k < OUT; k++){
+    let s = brain.b2[k];
+    for (let j = 0; j < HID; j++) s += brain.h[j] * brain.w2[k*HID + j];
+    raw[k] = s;
+    if (s > max) max = s;
+  }
+  let sum = 0;
+  for (let k = 0; k < OUT; k++){ raw[k] = Math.exp(raw[k] - max); sum += raw[k]; }  // softmax
+  for (let k = 0; k < OUT; k++) brain.out[k] = raw[k] / sum;
+  return brain.out;
+}
+function breed(a, b){
+  const kid = newBrain();
+  for (const key of ["w1","b1","w2","b2"]){
+    const A = a[key], B = b[key], K = kid[key];
+    for (let i = 0; i < K.length; i++){
+      K[i] = Math.random() < 0.5 ? A[i] : B[i];                 // crossover
+      if (Math.random() < MUT_RATE) K[i] += randn() * MUT_SIZE; // mutation
+    }
+  }
+  return kid;
+}
+function cloneBrain(a){
+  const c = newBrain();
+  for (const key of ["w1","b1","w2","b2"]) c[key] = a[key].slice();
+  return c;
+}
+
+/* ---------- state ---------- */
+let snakes, gen, record, history, speedIdx, run = 0, solvedStreak = 0;
+
+function newSnake(brain){
+  const s = { body:null, dir:0, food:null, alive:true, apples:0, steps:0, sinceFood:0, fitness:0, brain };
+  respawn(s);
+  return s;
+}
+function respawn(s){
+  const c = Math.floor(GRID/2);
+  s.body = [{x:c, y:c}, {x:c, y:c+1}, {x:c, y:c+2}];   // heading up, tail below
+  s.dir = 0; s.alive = true; s.apples = 0; s.steps = 0; s.sinceFood = 0; s.fitness = 0;
+  placeFood(s);
+}
+function occupied(s, x, y, ignoreTail){
+  const n = s.body.length - (ignoreTail ? 1 : 0);
+  for (let i = 0; i < n; i++) if (s.body[i].x === x && s.body[i].y === y) return true;
+  return false;
+}
+function placeFood(s){
+  for (let tries = 0; tries < 200; tries++){
+    const x = Math.floor(Math.random()*GRID), y = Math.floor(Math.random()*GRID);
+    if (!occupied(s, x, y, false)){ s.food = {x, y}; return; }
+  }
+  for (let y = 0; y < GRID; y++) for (let x = 0; x < GRID; x++)     // board nearly full
+    if (!occupied(s, x, y, false)){ s.food = {x, y}; return; }
+  s.food = null;                                                   // perfect game
+}
+function startFresh(){
+  snakes = Array.from({length:POP}, () => newSnake(newBrain()));
+  gen = 1; record = 0; history = []; solvedStreak = 0; run++;
+}
+
+/* ---------- what a snake senses, from its own point of view ---------- */
+function sense(s){
+  const head = s.body[0];
+  const fwd = DIRS[s.dir], left = DIRS[(s.dir+3)%4], right = DIRS[(s.dir+1)%4];
+  const blocked = d => {
+    const x = head.x + d[0], y = head.y + d[1];
+    return (x < 0 || y < 0 || x >= GRID || y >= GRID || occupied(s, x, y, true)) ? 1 : 0;
+  };
+  const fx = s.food ? s.food.x - head.x : 0;
+  const fy = s.food ? s.food.y - head.y : 0;
+  return [
+    blocked(fwd), blocked(left), blocked(right),
+    (fx*fwd[0]   + fy*fwd[1])   / GRID,     // apple ahead / behind
+    (fx*right[0] + fy*right[1]) / GRID,     // apple to the right / left
+    s.body.length / (GRID*GRID),
+    s.sinceFood / (STARVE + 3*s.body.length)
+  ];
+}
+
+/* ---------- one move for everyone ---------- */
+function step(){
+  let alive = 0;
+  for (const s of snakes){
+    if (!s.alive) continue;
+
+    const out = think(s.brain, sense(s));
+    let a = 0;
+    for (let k = 1; k < OUT; k++) if (out[k] > out[a]) a = k;
+    s.dir = (s.dir + (a === 0 ? 3 : a === 1 ? 0 : 1)) % 4;   // 0 left, 1 straight, 2 right
+
+    const d = DIRS[s.dir];
+    const nx = s.body[0].x + d[0], ny = s.body[0].y + d[1];
+    s.steps++; s.sinceFood++;
+
+    const starved = s.sinceFood > STARVE + 3*s.body.length;
+    const crashed = nx < 0 || ny < 0 || nx >= GRID || ny >= GRID || occupied(s, nx, ny, true);
+    if (crashed || starved){
+      s.alive = false;
+      s.fitness = s.steps + s.apples * 250 + s.apples * s.apples * 40;  // apples matter far more than time
+      continue;
+    }
+
+    s.body.unshift({x:nx, y:ny});
+    if (s.food && nx === s.food.x && ny === s.food.y){ s.apples++; s.sinceFood = 0; placeFood(s); }
+    else s.body.pop();
+
+    alive++;
+  }
+  return alive;
+}
+
+/* ---------- generation turnover ---------- */
+function nextGeneration(){
+  for (const s of snakes) if (s.alive) s.fitness = s.steps + s.apples * 250 + s.apples * s.apples * 40;
+
+  const scores = snakes.map(s => s.apples);
+  const best = Math.max(...scores);
+  const mean = scores.reduce((a,c) => a + c, 0) / scores.length;
+  record = Math.max(record, best);
+  history.push({ best, mean });
+
+  // once it has clearly won for a while, wipe the brains and let the next audience watch it learn again
+  solvedStreak = best >= SCORE_CAP ? solvedStreak + 1 : 0;
+  if (solvedStreak >= SOLVED_STREAK){ startFresh(); return; }
+
+  const ranked = [...snakes].sort((a,b) => b.fitness - a.fitness);
+  const eliteCount = Math.max(2, Math.round(POP * ELITE_FRAC));
+  const elites = ranked.slice(0, eliteCount);
+  const pick = () => elites[Math.floor(Math.random() * elites.length)].brain;
+
+  const kids = [newSnake(cloneBrain(ranked[0].brain))];          // champion survives untouched
+  while (kids.length < POP) kids.push(newSnake(breed(pick(), pick())));
+
+  snakes = kids;
+  gen++;
+}
+
+/* ---------- drawing ---------- */
+const game = document.getElementById("game").getContext("2d");
+const chart = document.getElementById("chart").getContext("2d");
+const brainC = document.getElementById("brain").getContext("2d");
+
+function leadingSnake(){
+  let best = null;
+  for (const s of snakes) if (s.alive && (!best || s.apples > best.apples)) best = s;
+  return best;
+}
+
+function drawGame(){
+  const px = GRID * CELL;
+  game.fillStyle = "#0d1426"; game.fillRect(0,0,px,px);
+
+  game.strokeStyle = "#182241"; game.lineWidth = 1;
+  for (let i = 1; i < GRID; i++){
+    game.beginPath(); game.moveTo(i*CELL, 0); game.lineTo(i*CELL, px); game.stroke();
+    game.beginPath(); game.moveTo(0, i*CELL); game.lineTo(px, i*CELL); game.stroke();
+  }
+
+  const s = leadingSnake();
+  if (!s) return;
+
+  if (s.food){
+    game.fillStyle = "#ff6b81";
+    game.beginPath(); game.arc((s.food.x+0.5)*CELL, (s.food.y+0.5)*CELL, CELL*0.32, 0, Math.PI*2); game.fill();
+  }
+
+  s.body.forEach((c, i) => {
+    game.fillStyle = i === 0 ? "#ffc44d" : "#7dffb2";
+    game.globalAlpha = i === 0 ? 1 : 0.75 - Math.min(0.45, i/60);
+    game.fillRect(c.x*CELL + 2, c.y*CELL + 2, CELL - 4, CELL - 4);
+  });
+  game.globalAlpha = 1;
+
+  game.fillStyle = "#e8edf9";
+  game.font = "bold 40px ui-sans-serif,system-ui,sans-serif";
+  game.textAlign = "center";
+  game.fillText(String(s.apples), px/2, 52);
+}
+
+function drawChart(){
+  const c = chart.canvas, w = c.width, h = c.height;
+  const padL = 54, padB = 40, padT = 18, padR = 14;
+  chart.clearRect(0,0,w,h);
+
+  const maxY = Math.max(4, ...history.map(p => p.best)) * 1.15;
+  const maxX = Math.max(12, history.length);
+
+  chart.strokeStyle = "#243154"; chart.lineWidth = 1;
+  chart.fillStyle = "#8d9ac0"; chart.font = "18px ui-sans-serif,system-ui,sans-serif";
+  chart.textAlign = "right"; chart.textBaseline = "middle";
+  for (let i = 0; i <= 4; i++){
+    const y = padT + (h - padT - padB) * (i/4);
+    chart.beginPath(); chart.moveTo(padL, y); chart.lineTo(w - padR, y); chart.stroke();
+    chart.fillText(Math.round(maxY * (1 - i/4)), padL - 10, y);
+  }
+  chart.textAlign = "center"; chart.textBaseline = "top";
+  chart.fillText("generation " + history.length, (padL + w - padR)/2, h - padB + 12);
+
+  const X = i => padL + (w - padL - padR) * (i / Math.max(1, maxX - 1));
+  const Y = v => padT + (h - padT - padB) * (1 - v / maxY);
+
+  const line = (key, color, width) => {
+    if (history.length < 2) return;
+    chart.strokeStyle = color; chart.lineWidth = width;
+    chart.beginPath();
+    history.forEach((p, i) => i ? chart.lineTo(X(i), Y(p[key])) : chart.moveTo(X(i), Y(p[key])));
+    chart.stroke();
+  };
+  line("mean", "#4dd6ff", 2.5);
+  line("best", "#ffc44d", 3.5);
+
+  if (history.length){
+    const last = history[history.length-1];
+    chart.fillStyle = "#ffc44d";
+    chart.beginPath(); chart.arc(X(history.length-1), Y(last.best), 6, 0, Math.PI*2); chart.fill();
+  }
+}
+
+function drawBrain(){
+  const c = brainC.canvas, w = c.width, h = c.height;
+  brainC.clearRect(0,0,w,h);
+  const leader = leadingSnake();
+  if (!leader) return;
+  const br = leader.brain;
+
+  const colX = [150, w/2, w - 120];
+  const pos = (n, i, x) => ({ x, y: (h/(n+1)) * (i+1) });
+  const inputs = ["wall ahead", "wall left", "wall right", "apple ahead", "apple right", "how long", "how hungry"];
+  const outputs = ["turn left", "go straight", "turn right"];
+
+  const edge = (a, b, weight, activation) => {
+    const mag = Math.min(1, Math.abs(weight) / 1.6);
+    brainC.globalAlpha = 0.12 + mag * 0.75 * (0.35 + 0.65 * Math.abs(activation));
+    brainC.strokeStyle = weight >= 0 ? "#ffc44d" : "#4dd6ff";
+    brainC.lineWidth = 0.6 + mag * 3.2;
+    brainC.beginPath(); brainC.moveTo(a.x, a.y); brainC.lineTo(b.x, b.y); brainC.stroke();
+  };
+
+  for (let j = 0; j < HID; j++){
+    const hp = pos(HID, j, colX[1]);
+    for (let i = 0; i < IN; i++) edge(pos(IN, i, colX[0]), hp, br.w1[j*IN + i], br.h[j]);
+    for (let k = 0; k < OUT; k++) edge(hp, pos(OUT, k, colX[2]), br.w2[k*HID + j], br.out[k]);
+  }
+  brainC.globalAlpha = 1;
+
+  const node = (p, r, val, label, align) => {
+    const t = Math.min(1, Math.abs(val));
+    brainC.fillStyle = val >= 0 ? `rgba(255,196,77,${0.25 + 0.75*t})` : `rgba(77,214,255,${0.25 + 0.75*t})`;
+    brainC.beginPath(); brainC.arc(p.x, p.y, r, 0, Math.PI*2); brainC.fill();
+    brainC.strokeStyle = "#243154"; brainC.lineWidth = 2; brainC.stroke();
+    if (label){
+      brainC.fillStyle = "#8d9ac0"; brainC.font = "16px ui-sans-serif,system-ui,sans-serif";
+      brainC.textAlign = align; brainC.textBaseline = "middle";
+      brainC.fillText(label, align === "right" ? p.x - r - 10 : p.x + r + 10, p.y);
+    }
+  };
+
+  const senses = sense(leader);
+  let chosen = 0;
+  for (let k = 1; k < OUT; k++) if (br.out[k] > br.out[chosen]) chosen = k;
+
+  for (let i = 0; i < IN; i++)  node(pos(IN, i, colX[0]), 11, senses[i], inputs[i], "right");
+  for (let j = 0; j < HID; j++) node(pos(HID, j, colX[1]), 9, br.h[j], null);
+  for (let k = 0; k < OUT; k++){
+    node(pos(OUT, k, colX[2]), 14, br.out[k] * 2 - 1, outputs[k], "left");
+    if (k === chosen){
+      const p = pos(OUT, k, colX[2]);
+      brainC.strokeStyle = "#e8edf9"; brainC.lineWidth = 2;
+      brainC.beginPath(); brainC.arc(p.x, p.y, 20, 0, Math.PI*2); brainC.stroke();
+    }
+  }
+}
+
+/* ---------- HUD ---------- */
+const el = id => document.getElementById(id);
+function drawHUD(alive){
+  const leader = leadingSnake();
+  el("s-gen").textContent = gen;
+  el("s-alive").textContent = alive;
+  el("s-score").textContent = leader ? leader.apples : 0;
+  el("s-record").textContent = record;
+
+  if (history.length >= 2){
+    const first = history[0].best, last = history[history.length-1].best;
+    el("cap").innerHTML = `Generation 1 ate <em>${first}</em> apples. Generation ${history.length} ate <em>${last}</em>. Nobody wrote the strategy — it was bred.`
+      + (run > 1 ? ` <span style="color:var(--dim)">(attempt #${run} from scratch)</span>` : "");
+  }
+}
+
+/* ---------- loop ---------- */
+let acc = 0, aliveNow = POP;
+function frame(){
+  acc += SPEEDS[speedIdx] * MOVES_PER_FRAME;
+  while (acc >= 1){
+    acc--;
+    aliveNow = step();
+    const leader = leadingSnake();
+    if (aliveNow === 0 || (leader && leader.apples >= SCORE_CAP)){
+      nextGeneration(); aliveNow = POP; acc = 0; break;
+    }
+  }
+  drawGame(); drawChart(); drawBrain(); drawHUD(aliveNow);
+  requestAnimationFrame(frame);
+}
+
+/* ---------- controls ---------- */
+speedIdx = 0;
+el("btn-speed").innerHTML = "Speed " + SPEEDS[0] + "&times;";
+el("btn-speed").onclick = () => {
+  speedIdx = (speedIdx + 1) % SPEEDS.length;
+  el("btn-speed").innerHTML = "Speed " + SPEEDS[speedIdx] + "&times;";
+};
+el("btn-reset").onclick = startFresh;
+
+/* ---------- self-check ---------- */
+function selfCheck(){
+  const b = newBrain();
+  const o = think(b, [1,0,0, 0.3, -0.2, 0.05, 0.1]);
+  console.assert(o.length === OUT, "must produce one score per choice");
+  console.assert(Math.abs(o.reduce((a,c) => a+c, 0) - 1) < 1e-9, "choices must form a probability");
+  console.assert(b.h.every(Number.isFinite), "hidden activations must be finite");
+
+  const save = snakes, saveGen = gen, saveHist = history;
+  snakes = Array.from({length:POP}, () => newSnake(newBrain()));
+  history = [];
+  nextGeneration();
+  console.assert(snakes.length === POP, "population size must be stable, got " + snakes.length);
+  console.assert(history.length === 1, "each generation must log exactly one point");
+  snakes = save; gen = saveGen; history = saveHist;
+
+  const kid = breed(newBrain(), newBrain());
+  console.assert(kid.w2.length === HID*OUT, "child brain must keep its shape");
+  console.log("self-check ok");
+}
+
+startFresh();
+selfCheck();
+frame();
+</script>
+</body>
+</html>
