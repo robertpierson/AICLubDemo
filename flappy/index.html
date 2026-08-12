@@ -97,6 +97,7 @@ const IN = 5, HID = 8, OUT = 1;
 const SCORE_CAP = 40;             // a bird past this has clearly solved the game
 const SOLVED_STREAK = 8;          // that many solved generations in a row => start the story over
 const SPEEDS = [1, 2, 4, 16];     // first one is the default — watchable pace
+const STEPS_PER_FRAME = 0.55;     // at 1x: physics runs at ~33 steps/sec, slow enough to follow
 
 /* ---------- tiny neural net ---------- */
 function randn(){
@@ -367,14 +368,16 @@ function drawHUD(alive){
 }
 
 /* ---------- loop ---------- */
+let acc = 0, aliveNow = POP;
 function frame(){
-  let alive = 0;
-  for (let i = 0; i < SPEEDS[speedIdx]; i++){
-    alive = step();
+  acc += SPEEDS[speedIdx] * STEPS_PER_FRAME;
+  while (acc >= 1){
+    acc--;
+    aliveNow = step();
     const leaderScore = Math.max(...birds.map(b => b.alive ? b.score : 0));
-    if (alive === 0 || leaderScore >= SCORE_CAP){ nextGeneration(); alive = POP; break; }
+    if (aliveNow === 0 || leaderScore >= SCORE_CAP){ nextGeneration(); aliveNow = POP; acc = 0; break; }
   }
-  drawGame(); drawChart(); drawBrain(); drawHUD(alive);
+  drawGame(); drawChart(); drawBrain(); drawHUD(aliveNow);
   requestAnimationFrame(frame);
 }
 
